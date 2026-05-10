@@ -1008,25 +1008,51 @@ def unify_kv_cache_spec_page_size(
     kv_cache_spec: dict[str, KVCacheSpec],
 ) -> dict[str, KVCacheSpec]:
     """
-    Unify the page size of the given KVCacheSpec. If the page size of all layers
-    are the same, return the original KVCacheSpec. If not same, unify the page
-    size by increasing the block size of layers with smaller page size. Raise
-    NotImplementedError if failed to unify the page size.
+    Unify the page size of the given KVCacheSpec. If the page size of all
+    attention layers are the same, return the original KVCacheSpec. If not,
+    unify the page size by increasing the block size of layers with smaller
+    page size. Raise NotImplementedError if unification cannot be done.
+
+    MambaSpec layers are excluded from this unification: their
+    page_size_bytes is determined by the Mamba state shape and is not
+    block_size-linear, so applying ``replace(layer_spec, block_size=...)``
+    does not change a MambaSpec's page_size_bytes. Including Mamba layers
+    in the block_size-scaling loop produces an AssertionError on hybrid
+    (attention + Mamba) models such as Qwen3.5/Qwen3.6. Mamba layers are
+    placed in their own ``KVCacheGroupSpec`` by downstream grouping and
+    their per-block memory is aligned with attention pages separately via
+    ``cache_config.mamba_page_size_padded`` in
+    ``vllm/platforms/interface.py``.
 
     Args:
         kv_cache_spec: The KVCacheSpec of each attention layer in the model
 
     Returns:
-        The updated KVCacheSpec with the same page_size_bytes.
+        The updated KVCacheSpec with the same page_size_bytes for non-Mamba
+        layers; Mamba layers are returned unchanged.
     """
-    page_sizes = {layer.page_size_bytes for layer in kv_cache_spec.values()}
+    # Separate Mamba specs from attention specs. MambaSpec.page_size_bytes
+    # depends on the Mamba state shape, not on block_size; block_size scaling
+    # cannot align it with attention pages. Downstream grouping puts Mamba
+    # layers in their own KV cache group regardless.
+    mamba_specs = {
+        name: spec for name, spec in kv_cache_spec.items()
+        if isinstance(spec, MambaSpec)
+    }
+    attn_specs = {
+        name: spec for name, spec in kv_cache_spec.items()
+        if not isinstance(spec, MambaSpec)
+    }
+
+    page_sizes = {layer.page_size_bytes for layer in attn_specs.values()}
     if len(page_sizes) <= 1:
-        # All layers have the same page size, no need to unify.
+        # All attention layers have the same page size (or none); nothing
+        # to unify. Return original (Mamba specs preserved).
         return kv_cache_spec
 
     max_page_size = max(page_sizes)
-    new_kv_cache_spec = {}
-    for layer_name, layer_spec in kv_cache_spec.items():
+    new_kv_cache_spec = dict(mamba_specs)  # passthrough Mamba specs
+    for layer_name, layer_spec in attn_specs.items():
         if layer_spec.page_size_bytes == max_page_size:
             new_kv_cache_spec[layer_name] = layer_spec
         else:
