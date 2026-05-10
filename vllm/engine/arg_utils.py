@@ -1674,25 +1674,32 @@ class EngineArgs:
         # Users can add extra layers via --kv-cache-dtype-skip-layers.
         if resolved_cache_dtype.startswith("turboquant_"):
             if model_config.is_hybrid:
-                raise NotImplementedError(
-                    "TurboQuant KV cache is not supported for hybrid "
-                    "(attention + Mamba) models. Boundary layer protection "
-                    "requires uniform attention layers."
+                # On hybrid (attention + Mamba) models, skip boundary-layer
+                # protection: it would assign skip layers by index against
+                # num_hidden_layers which counts both attention and Mamba
+                # layers, producing wrong indices. Apply TurboQuant uniformly
+                # across all attention layers; Mamba layers do not use the
+                # KV cache path. See unify_kv_cache_spec_page_size for the
+                # companion fix that filters MambaSpec out of unification.
+                logger.info(
+                    "TQ on hybrid model: skipping boundary-layer protection; "
+                    "applying TurboQuant uniformly to all attention layers."
                 )
-            from vllm.model_executor.layers.quantization.turboquant.config import (
-                TurboQuantConfig,
-            )
+            else:
+                from vllm.model_executor.layers.quantization.turboquant.config import (
+                    TurboQuantConfig,
+                )
 
-            num_layers = model_config.hf_text_config.num_hidden_layers
-            boundary = TurboQuantConfig.get_boundary_skip_layers(num_layers)
-            existing = set(cache_config.kv_cache_dtype_skip_layers)
-            merged = sorted(existing | set(boundary), key=lambda x: int(x))
-            cache_config.kv_cache_dtype_skip_layers = merged
-            logger.info(
-                "TQ: skipping layers %s for boundary protection (num_layers=%d)",
-                merged,
-                num_layers,
-            )
+                num_layers = model_config.hf_text_config.num_hidden_layers
+                boundary = TurboQuantConfig.get_boundary_skip_layers(num_layers)
+                existing = set(cache_config.kv_cache_dtype_skip_layers)
+                merged = sorted(existing | set(boundary), key=lambda x: int(x))
+                cache_config.kv_cache_dtype_skip_layers = merged
+                logger.info(
+                    "TQ: skipping layers %s for boundary protection (num_layers=%d)",
+                    merged,
+                    num_layers,
+                )
 
         ray_runtime_env = None
         if is_ray_initialized():
