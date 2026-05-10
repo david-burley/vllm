@@ -533,8 +533,34 @@ class Platform:
 
         kv_quant_mode = get_kv_quant_mode(cache_config.cache_dtype)
 
-        # Compute attention page size for 1 token
-        if model_config.use_mla:
+        # Compute attention page size for 1 token.
+        # For TurboQuant cache dtypes, the actual per-token KV memory is
+        # the packed slot_size_aligned (key_packed + value_packed, single
+        # combined slot per head — see TurboQuantAttentionBackend
+        # .get_kv_cache_shape) rather than the default
+        # ``2 * num_kv_heads * head_size * sizeof(dtype)`` used by
+        # AttentionSpec.real_page_size_bytes. Without this branch, the
+        # platform overestimates attention page size for TQ models, picks
+        # too small a block_size to match mamba_page, and the actual TQ
+        # attention page ends up smaller than mamba_page after padding —
+        # which then trips ``get_uniform_page_size``'s single-page-size
+        # assertion on hybrid (attention + Mamba) models.
+        if cache_config.cache_dtype.startswith("turboquant_"):
+            from vllm.model_executor.layers.quantization.turboquant.config import (
+                TurboQuantConfig,
+            )
+
+            tq_cfg = TurboQuantConfig.from_cache_dtype(
+                cache_config.cache_dtype, model_config.get_head_size()
+            )
+            # 1 combined K+V slot per head per token (see TQ backend
+            # get_kv_cache_shape: (num_blocks, block_size, num_kv_heads,
+            # slot_size_aligned)).
+            attn_page_size_1_token = (
+                model_config.get_num_kv_heads(parallel_config)
+                * tq_cfg.slot_size_aligned
+            )
+        elif model_config.use_mla:
             attn_page_size_1_token = MLAAttentionSpec(
                 block_size=1,
                 num_kv_heads=model_config.get_num_kv_heads(parallel_config),
