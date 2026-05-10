@@ -36,6 +36,7 @@ from vllm.v1.core.kv_cache_utils import (
     is_kv_cache_spec_uniform,
     make_block_hash_with_group_id,
     tensor_data,
+    unify_kv_cache_spec_page_size,
 )
 from vllm.v1.kv_cache_interface import (
     ChunkedLocalAttentionSpec,
@@ -2214,3 +2215,100 @@ def test_hma_not_disabled_when_kv_events_enabled():
     assert vllm_config.scheduler_config.disable_hybrid_kv_cache_manager is False, (
         "kv_events_config must not force-disable the hybrid KV cache manager."
     )
+
+
+def test_unify_kv_cache_spec_page_size_hybrid_passes_through_mamba():
+    """Regression test: hybrid attention+Mamba models must not crash in
+    unify_kv_cache_spec_page_size when attention pages differ in size.
+
+    Before this fix, dataclasses.replace(mamba_spec, block_size=N) does not
+    change MambaSpec.page_size_bytes (which is computed from the Mamba state
+    shape, not from block_size), so the unify loop's
+    ``assert new_spec.page_size_bytes == max_page_size`` fails.
+
+    Repro: one attention layer with page_size 8192, one Mamba layer with
+    page_size 4096. The unification should leave the Mamba spec unchanged
+    and unify only attention specs (in this case, only one of each, so the
+    early-return path applies).
+    """
+    attn_spec = new_kv_cache_spec(block_size=16, num_kv_heads=2, head_size=64)
+    mamba_spec = new_mamba_spec(block_size=16, shapes=((2, 256),))
+    kv_cache_spec: dict[str, KVCacheSpec] = {
+        "attn.0": attn_spec,
+        "mamba.0": mamba_spec,
+    }
+    # Sanity: attention and mamba pages differ.
+    assert attn_spec.page_size_bytes != mamba_spec.page_size_bytes
+
+    # With only one attention spec, page_sizes set has size 1 — early return.
+    out = unify_kv_cache_spec_page_size(kv_cache_spec)
+    assert out["attn.0"] is attn_spec
+    assert out["mamba.0"] is mamba_spec
+
+
+def test_unify_kv_cache_spec_page_size_hybrid_unifies_attention_only():
+    """Hybrid model with multiple attention layers of differing page size:
+    attention layers get block_size-scaled to a unified page; Mamba layer is
+    passed through unchanged.
+
+    This covers the exact production failure mode: Qwen3.5/Qwen3.6 with
+    --kv-cache-dtype turboquant_4bit_nc has multiple attention layer specs
+    (some at TQ-compressed slot, some not depending on boundary protection)
+    plus Mamba layers. Pre-fix, the unify loop iterates Mamba specs and
+    asserts; post-fix, Mamba is filtered out and attention is unified.
+    """
+    # Two attention layers with mismatched page sizes that ARE divisible
+    # (the ratio path). FullAttentionSpec page_size_bytes scales linearly
+    # with block_size, so block_size=16 → 2*16*2*64*4 = 16384 bytes;
+    # block_size=8 → 2*8*2*64*4 = 8192 bytes (ratio = 2).
+    attn_big = new_kv_cache_spec(block_size=16, num_kv_heads=2, head_size=64)
+    attn_small = new_kv_cache_spec(block_size=8, num_kv_heads=2, head_size=64)
+    mamba = new_mamba_spec(block_size=16, shapes=((2, 256),))
+    big_page = attn_big.page_size_bytes
+    small_page = attn_small.page_size_bytes
+    mamba_page = mamba.page_size_bytes
+    assert big_page == small_page * 2  # divisible
+    assert mamba_page != big_page
+
+    kv_cache_spec: dict[str, KVCacheSpec] = {
+        "attn.0": attn_big,
+        "attn.1": attn_small,
+        "mamba.0": mamba,
+    }
+
+    out = unify_kv_cache_spec_page_size(kv_cache_spec)
+
+    # Attention layers unified to max page size.
+    assert out["attn.0"].page_size_bytes == big_page
+    assert out["attn.1"].page_size_bytes == big_page
+    # attn.1 had block_size scaled up by ratio=2.
+    assert out["attn.1"].block_size == attn_small.block_size * 2
+    # Mamba layer untouched (would have triggered the assert pre-fix).
+    assert out["mamba.0"] is mamba
+    assert out["mamba.0"].page_size_bytes == mamba_page
+
+
+def test_unify_kv_cache_spec_page_size_pure_mamba():
+    """Pure-Mamba models (no attention layers) early-return without crashing."""
+    spec_a = new_mamba_spec(block_size=16, shapes=((2, 256),))
+    spec_b = new_mamba_spec(block_size=16, shapes=((4, 128),))
+    kv_cache_spec: dict[str, KVCacheSpec] = {
+        "m0": spec_a,
+        "m1": spec_b,
+    }
+    out = unify_kv_cache_spec_page_size(kv_cache_spec)
+    # Pure-Mamba: attn_specs is empty, page_sizes is empty, early return
+    # preserves the original dict.
+    assert out is kv_cache_spec or out == kv_cache_spec
+
+
+def test_unify_kv_cache_spec_page_size_pure_attention_uniform():
+    """Existing behavior preserved for non-hybrid uniform attention models."""
+    spec = new_kv_cache_spec(block_size=16, num_kv_heads=2, head_size=64)
+    kv_cache_spec: dict[str, KVCacheSpec] = {
+        "a0": spec,
+        "a1": spec,
+    }
+    out = unify_kv_cache_spec_page_size(kv_cache_spec)
+    # Single distinct page size → early return preserves original.
+    assert out is kv_cache_spec or out == kv_cache_spec
